@@ -1,0 +1,28 @@
+name: bbchat-openhands-agents
+
+services:
+  openhands-ken:
+    image: bbchat-openhands-base:latest
+    container_name: openhands-ken
+    restart: unless-stopped
+    env_file:
+      - ./data/ken/.env
+    volumes:
+      - ./data/ken:/agent-data
+    networks:
+      - botbrain-local_default
+
+  openhands-knuth:
+    image: bbchat-openhands-base:latest
+    container_name: openhands-knuth
+    restart: unless-stopped
+    env_file:
+      - ./data/knuth/.env
+    volumes:
+      - ./data/knuth:/agent-data
+    networks:
+      - botbrain-local_default
+
+networks:
+  botbrain-local_default:
+    external: true

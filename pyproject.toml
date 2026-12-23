@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bbchat-openhands-plugin"
+version = "0.1.0"
+description = "Native BotBrain Chat WebSocket/REST plugin, multi-participant etiquette skill, installer, and multi-agent Docker image for OpenHands SDK"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "openhands-sdk>=1.73.0",
+    "openhands-tools>=1.73.0",
+    "aiohttp>=3.10.0",
+]
+
+[project.scripts]
+bbchat-openhands = "bbchat_openhands.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["bbchat_openhands*"]

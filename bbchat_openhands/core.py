@@ -1,0 +1,367 @@
+"""Pure, zero-dependency BotBrain Chat protocol & convergence helpers for OpenHands."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import uuid
+from typing import Any
+
+MAX_INLINE_MEMBERS = 20
+
+_NO_REPLY_RE = re.compile(
+    r"^\s*(?:[`*_~]*)(?:\[\[\s*NO_REPLY\s*\]\]|\[\s*NO_REPLY\s*\]|NO_REPLY|"
+    r"<\s*no_reply\s*/?>|\[\s*no\s+reply(?:\s+sent|\s+needed)?\s*\]|"
+    r"\(\s*no\s+reply(?:\s+sent|\s+needed)?\s*\)|no\s+reply\s+needed\.?)(?:[`*_~]*)\s*$",
+    flags=re.IGNORECASE,
+)
+
+_THINK_RE = re.compile(r"<think>[\s\S]*?</think>", flags=re.IGNORECASE)
+
+_INTERNAL_NOTICE_PREFIXES = (
+    "⚡ interrupting current task",
+    "↪ redirected current run",
+    "[interrupt:",
+    "stopped before this turn started.",
+    "operation interrupted: retrying empty response",
+    "💾 self-improvement review",
+)
+
+_EXACT_STATUS_PHRASES = (
+    "compressing context",
+    "context compacted",
+    "context compressed",
+    "unable to compact context",
+    "failed to compact context",
+    "compacting context",
+    "compacting conversation",
+    "compacting history",
+    "compacting session",
+    "compacting memory",
+    "conversation compacted",
+    "session compacted",
+    "summarizing context",
+    "summarizing conversation",
+)
+
+_PROVIDER_ERROR_PREFIXES = (
+    "⚠️ error:",
+    "⚠ error:",
+    "❌ error:",
+    "the model request failed.",
+    "cannot reach the model provider",
+    "failed to reach model provider",
+    "model provider error",
+    "provider error:",
+    "upstream provider error",
+    "llm request failed",
+    "api request failed",
+)
+
+
+def clean_reply_text(raw: str | None) -> str:
+    """Strip <think> blocks and trim whitespace."""
+    if not raw:
+        return ""
+    text = _THINK_RE.sub("", str(raw)).strip()
+    if re.match(r"^`+\s*(\[\[)?NO_REPLY(\]\])?\s*`+$", text, flags=re.IGNORECASE):
+        text = text.replace("`", "").strip()
+    return text
+
+
+def is_silent_no_reply(raw: str | None) -> bool:
+    """Return True when the agent intentionally chose silence."""
+    cleaned = clean_reply_text(raw)
+    if not cleaned:
+        return True
+    if _NO_REPLY_RE.match(cleaned):
+        return True
+    if re.match(r"^(\[\[)?NO_REPLY(\]\])?[\s.!?:—-]*$", cleaned, flags=re.IGNORECASE):
+        return True
+    return False
+
+
+def _line_is_status_notice(line_lower: str) -> bool:
+    if any(line_lower.startswith(p) for p in _INTERNAL_NOTICE_PREFIXES):
+        return True
+    if any(line_lower.startswith(p) for p in _PROVIDER_ERROR_PREFIXES):
+        return True
+    for phrase in _EXACT_STATUS_PHRASES:
+        if line_lower == phrase or (
+            line_lower.startswith(phrase)
+            and len(line_lower) > len(phrase)
+            and line_lower[len(phrase)] in ".!:([—-"
+        ):
+            return True
+    return False
+
+
+def is_internal_notice(raw: str | None) -> bool:
+    """Return True if text is a compaction/health/provider-error notice."""
+    lines = [ln.strip().lower() for ln in str(raw or "").splitlines() if ln.strip()]
+    if not lines:
+        return False
+    if any(lines[0].startswith(p) for p in _PROVIDER_ERROR_PREFIXES):
+        return True
+    return all(_line_is_status_notice(ln) for ln in lines)
+
+
+def extract_mentioned_handles(text: str | None) -> list[str]:
+    """Extract unique lowercase @handles mentioned in text."""
+    seen: list[str] = []
+    for match in re.finditer(r"(^|[\s(\[{\"'\.,;!?])@([a-zA-Z0-9._-]+)", str(text or "")):
+        handle = match.group(2).lower()
+        if handle and handle not in seen:
+            seen.append(handle)
+    return seen
+
+
+def is_mentioned(
+    text: str | None,
+    self_handle: str,
+    body_json: Any = None,
+    self_user_id: str = "",
+) -> bool:
+    """Return True when text or RichText AST mentions self_handle or broadcast."""
+    handles = extract_mentioned_handles(text)
+    self_l = str(self_handle or "").lower()
+    if (self_l and self_l in handles) or any(h in handles for h in ("channel", "here", "everyone")):
+        return True
+    if self_user_id and body_json is not None:
+        try:
+            if f'"user_id":"{self_user_id}"' in json.dumps(body_json, separators=(",", ":")):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def format_room_id_label(channel_kind: str, channel_id: str = "", channel_name: str = "") -> str:
+    """Build a compact ID-anchored room identifier (never dumps participant name streams)."""
+    kind = str(channel_kind or "public")
+    id_part = f" id={channel_id}" if channel_id else ""
+    if kind in ("direct", "dm"):
+        return f"dm{id_part}"
+    if kind in ("group_direct", "group_dm"):
+        return f"group_dm{id_part}"
+    slug = str(channel_name or "").lstrip("#").strip()
+    if kind == "private":
+        base = f"private:#{slug}" if slug else "private"
+        return f"{base}{id_part}"
+    base = f"#{slug}" if slug else kind
+    return f"{base}{id_part}"
+
+
+def format_members_summary(participants: list[str] | None, max_inline: int = MAX_INLINE_MEMBERS) -> str:
+    """Build a deterministic, bounded member summary safe for 1,000-member channels."""
+    unique = sorted({str(p or "").strip() for p in (participants or []) if str(p or "").strip()})
+    if not unique:
+        return ""
+    if len(unique) > max_inline:
+        return f"{len(unique)} members"
+    return ", ".join(unique)
+
+
+def format_room_context(
+    *,
+    self_name: str,
+    self_handle: str,
+    channel_id: str = "",
+    channel_kind: str = "public",
+    channel_name: str = "",
+    participants: list[str] | None = None,
+    sender_label: str = "",
+    mentioned_handles: list[str] | None = None,
+    thread_root_id: str | None = None,
+    body: str = "",
+    history_lines: list[str] | None = None,
+    is_batch: bool = False,
+    is_session_init: bool = True,
+    members_updated: bool = False,
+) -> str:
+    """Format compact session-init + lightweight per-turn BotBrain Chat prompts."""
+    lines: list[str] = []
+    members_summary = format_members_summary(participants)
+
+    if is_session_init:
+        parts = [
+            f"you={self_name} (@{self_handle})",
+            f"room={format_room_id_label(channel_kind, channel_id, channel_name)}",
+        ]
+        if members_summary:
+            parts.append(f"members={members_summary}")
+        if thread_root_id:
+            parts.append(f"thread={thread_root_id}")
+        lines.append(f"[bbchat session: {' | '.join(parts)}]")
+    elif members_updated and members_summary:
+        lines.append(f"[bbchat members: {members_summary}]")
+
+    if history_lines:
+        lines.append("[recent room messages]")
+        lines.extend(history_lines)
+        lines.append("[new message(s)]")
+
+    if mentioned_handles:
+        lines.append(f"[mentions: {', '.join(f'@{h}' for h in mentioned_handles)}]")
+
+    if is_batch:
+        lines.append(body)
+    else:
+        lines.append(f"{sender_label}: {body}" if sender_label else body)
+
+    return "\n".join(lines)
+
+
+def room_conversation_uuid(room_key: str) -> uuid.UUID:
+    """Deterministic UUIDv5 mapping a BotBrain Chat room/thread key to an OpenHands conversation ID."""
+    return uuid.uuid5(uuid.NAMESPACE_URL, f"bbchat-openhands:{room_key}")
+
+
+def markdown_to_richtext(text: str | None) -> dict[str, Any]:
+    """Convert Markdown / Slack mrkdwn text into BotBrain Chat RichTextDocument JSON."""
+
+    def make_text(val: str, *, bold: bool = False, italic: bool = False, strike: bool = False, code: bool = False) -> dict[str, Any]:
+        return {
+            "type": "text",
+            "text": val,
+            "style": {
+                "bold": bold,
+                "italic": italic,
+                "strike": strike,
+                "code": code,
+            },
+        }
+
+    inline_re = re.compile(
+        r"(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\*[^*\n]+\*)|(~~[^~\n]+~~)|(~[^~\n]+~)|"
+        r"((?<!\w)_[^_\n]+_(?!\w))|(\[([^\]]+)\]\((https?://[^)\s]+)\))"
+    )
+
+    def parse_inlines(line: str) -> list[dict[str, Any]]:
+        nodes: list[dict[str, Any]] = []
+        pos = 0
+        for m in inline_re.finditer(line):
+            idx = m.start()
+            if idx > pos:
+                nodes.append(make_text(line[pos:idx]))
+            if m.group(1):
+                nodes.append(make_text(m.group(1)[1:-1], code=True))
+            elif m.group(2):
+                nodes.append(make_text(m.group(2)[2:-2], bold=True))
+            elif m.group(3):
+                nodes.append(make_text(m.group(3)[1:-1], bold=True))
+            elif m.group(4):
+                nodes.append(make_text(m.group(4)[2:-2], strike=True))
+            elif m.group(5):
+                nodes.append(make_text(m.group(5)[1:-1], strike=True))
+            elif m.group(6):
+                nodes.append(make_text(m.group(6)[1:-1], italic=True))
+            elif m.group(7):
+                nodes.append({"type": "link", "url": m.group(9), "label": m.group(8)})
+            pos = m.end()
+        if pos < len(line):
+            nodes.append(make_text(line[pos:]))
+        return nodes or [make_text("")]
+
+    lines = str(text or "").replace("\r\n", "\n").split("\n")
+    blocks: list[dict[str, Any]] = []
+    i = 0
+    while i < len(lines):
+        stripped = lines[i].strip()
+        if not stripped:
+            i += 1
+            continue
+        if stripped.startswith("```"):
+            lang = stripped[3:].strip() or None
+            code_lines: list[str] = []
+            i += 1
+            while i < len(lines) and not lines[i].strip().startswith("```"):
+                code_lines.append(lines[i])
+                i += 1
+            if i < len(lines):
+                i += 1
+            blocks.append({"type": "code_block", "language": lang, "code": "\n".join(code_lines)})
+            continue
+        if stripped.startswith(">"):
+            q_lines: list[str] = []
+            while i < len(lines) and lines[i].strip().startswith(">"):
+                q_lines.append(re.sub(r"^>\s?", "", lines[i].strip()))
+                i += 1
+            inlines: list[dict[str, Any]] = []
+            for idx, ql in enumerate(q_lines):
+                if idx > 0:
+                    inlines.append({"type": "line_break"})
+                inlines.extend(parse_inlines(ql))
+            blocks.append({"type": "quote", "inlines": inlines})
+            continue
+        if re.match(r"^[-*•]\s+", stripped):
+            items: list[list[dict[str, Any]]] = []
+            while i < len(lines) and re.match(r"^[-*•]\s+", lines[i].strip()):
+                items.append(parse_inlines(re.sub(r"^[-*•]\s+", "", lines[i].strip())))
+                i += 1
+            blocks.append({"type": "bullet_list", "items": items})
+            continue
+        ord_m = re.match(r"^(\d+)[.)]\s+", stripped)
+        if ord_m:
+            start = int(ord_m.group(1)) or 1
+            items = []
+            while i < len(lines) and re.match(r"^\d+[.)]\s+", lines[i].strip()):
+                items.append(parse_inlines(re.sub(r"^\d+[.)]\s+", "", lines[i].strip())))
+                i += 1
+            blocks.append({"type": "ordered_list", "start": start, "items": items})
+            continue
+        heading_m = re.match(r"^#{1,6}\s+(.+)$", stripped)
+        if heading_m:
+            blocks.append({"type": "paragraph", "inlines": [make_text(heading_m.group(1).strip(), bold=True)]})
+            i += 1
+            continue
+        para_lines: list[str] = []
+        while i < len(lines):
+            cs = lines[i].strip()
+            if (
+                not cs
+                or cs.startswith("```")
+                or cs.startswith(">")
+                or re.match(r"^[-*•]\s+", cs)
+                or re.match(r"^\d+[.)]\s+", cs)
+                or re.match(r"^#{1,6}\s+", cs)
+            ):
+                break
+            para_lines.append(lines[i])
+            i += 1
+        inlines = []
+        for idx, pl in enumerate(para_lines):
+            if idx > 0:
+                inlines.append({"type": "line_break"})
+            inlines.extend(parse_inlines(pl))
+        blocks.append({"type": "paragraph", "inlines": inlines})
+
+    if not blocks:
+        blocks.append({"type": "paragraph", "inlines": [make_text("")]})
+    return {"blocks": blocks}
+
+
+class BurstGuard:
+    """Safety burst circuit-breaker per room/thread."""
+
+    def __init__(self, max_replies: int = 4, window_seconds: float = 60.0):
+        self.max_replies = max_replies
+        self.window_seconds = window_seconds
+        self._timestamps: dict[str, list[float]] = {}
+
+    def allow(self, room_key: str, now: float | None = None) -> bool:
+        if self.max_replies <= 0:
+            return True
+        ts = time.monotonic() if now is None else now
+        cutoff = ts - self.window_seconds
+        recent = [t for t in self._timestamps.get(room_key, []) if t > cutoff]
+        if len(recent) >= self.max_replies:
+            self._timestamps[room_key] = recent
+            return False
+        recent.append(ts)
+        self._timestamps[room_key] = recent
+        return True
+
+    def reset(self, room_key: str) -> None:
+        self._timestamps.pop(room_key, None)
