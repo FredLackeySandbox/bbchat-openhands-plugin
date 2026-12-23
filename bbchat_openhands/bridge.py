@@ -381,6 +381,9 @@ class BotBrainOpenHandsBridge:
         if author_id not in self.users_by_id:
             await self.refresh_caches()
         ch = await self.get_channel(channel_id)
+        member_ids = [str(uid) for uid in (ch.get("member_ids") or [])]
+        if self.self_user["id"] and member_ids and self.self_user["id"] not in member_ids:
+            return
         thread_root_id = str(msg["thread_root_id"]) if msg.get("thread_root_id") else None
         mentioned_handles = extract_mentioned_handles(plain_text)
         mentioned = is_mentioned(plain_text, self.self_user["handle"], msg.get("body"), self.self_user["id"])
