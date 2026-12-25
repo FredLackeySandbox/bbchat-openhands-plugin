@@ -1,9 +1,13 @@
 import asyncio
+import tempfile
 import unittest
+from pathlib import Path
 
 from bbchat_openhands.core import (
+    BBCHAT_CLIENT_ID,
     BurstGuard,
     GroupCoalescer,
+    build_ws_hello_frame,
     clean_reply_text,
     compute_stagger_delay_ms,
     extract_mentioned_handles,
@@ -13,8 +17,11 @@ from bbchat_openhands.core import (
     is_internal_notice,
     is_mentioned,
     is_silent_no_reply,
+    load_installation_id,
     markdown_to_richtext,
+    normalize_installation_id,
     room_conversation_uuid,
+    save_installation_id,
 )
 
 
@@ -205,6 +212,29 @@ class CoreTests(unittest.TestCase):
             c.clear()
 
         asyncio.run(_run())
+
+    def test_client_id_and_installation_id_persistence(self) -> None:
+        self.assertEqual(BBCHAT_CLIENT_ID, "bbchat-openhands/0.1.0")
+        self.assertEqual(normalize_installation_id("  k7m9p2x4qr\n"), "K7M9P2X4QR")
+        self.assertIsNone(normalize_installation_id("short"))
+        self.assertIsNone(normalize_installation_id("bad_id"))
+        self.assertIsNone(normalize_installation_id("A" * 17))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(load_installation_id(tmp))
+            self.assertEqual(save_installation_id(tmp, "k7m9p2x4qr"), "K7M9P2X4QR")
+            self.assertEqual((Path(tmp) / ".bbchat-installation-id").read_text(encoding="utf-8").strip(), "K7M9P2X4QR")
+            self.assertEqual(load_installation_id(tmp), "K7M9P2X4QR")
+            self.assertEqual(load_installation_id(tmp, env_override="xyz98765"), "XYZ98765")
+
+        self.assertEqual(
+            build_ws_hello_frame(BBCHAT_CLIENT_ID, None),
+            {"type": "hello", "client": "bbchat-openhands/0.1.0"},
+        )
+        self.assertEqual(
+            build_ws_hello_frame(BBCHAT_CLIENT_ID, "k7m9p2x4qr"),
+            {"type": "hello", "client": "bbchat-openhands/0.1.0", "installation_id": "K7M9P2X4QR"},
+        )
 
 
 if __name__ == "__main__":

@@ -16,8 +16,10 @@ from typing import Any
 import aiohttp
 
 from .core import (
+    BBCHAT_CLIENT_ID,
     BurstGuard,
     GroupCoalescer,
+    build_ws_hello_frame,
     clean_reply_text,
     compute_stagger_delay_ms,
     extract_mentioned_handles,
@@ -28,7 +30,10 @@ from .core import (
     is_internal_notice,
     is_mentioned,
     is_silent_no_reply,
+    load_installation_id,
     markdown_to_richtext,
+    normalize_installation_id,
+    save_installation_id,
 )
 from .runner import OpenHandsRunner
 
@@ -84,6 +89,7 @@ class BridgeConfig:
     max_burst_replies: int
     history_limit: int
     reply_mode: str
+    installation_id: str | None = None
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "BridgeConfig":
@@ -134,6 +140,7 @@ class BridgeConfig:
             max_burst_replies=max(0, int(e.get("BBCHAT_MAX_BURST_REPLIES", "4") or 4)),
             history_limit=max(1, int(e.get("BBCHAT_HISTORY_LIMIT", "15") or 15)),
             reply_mode=reply_mode,
+            installation_id=normalize_installation_id(e.get("BBCHAT_INSTALLATION_ID")),
         )
 
 
@@ -157,6 +164,7 @@ class BotBrainOpenHandsBridge:
         self.session: aiohttp.ClientSession | None = None
         self._ws: Any = None
         self.self_user: dict[str, str] | None = None
+        self.installation_id: str | None = load_installation_id(cfg.persistence_dir, cfg.installation_id)
         self.last_seq: int = 0
         self._stopped = False
 
@@ -179,17 +187,39 @@ class BotBrainOpenHandsBridge:
             is_peer_typing=self._is_peer_typing,
         )
 
+    def _capture_installation_id(self, raw: str | None) -> None:
+        if self.installation_id is not None:
+            return
+        norm = save_installation_id(self.cfg.persistence_dir, raw)
+        if norm:
+            self.installation_id = norm
+
     def _headers(self) -> dict[str, str]:
-        return {
+        headers = {
             "Authorization": f"Bearer {self.cfg.bbchat_token}",
             "Accept": "application/json",
             "Content-Type": "application/json",
+            "X-BBChat-Client": BBCHAT_CLIENT_ID,
+            "User-Agent": BBCHAT_CLIENT_ID,
         }
+        if self.installation_id:
+            headers["X-BBChat-Installation-Id"] = self.installation_id
+        return headers
+
+    def _ws_headers(self) -> dict[str, str]:
+        headers = {
+            "X-BBChat-Client": BBCHAT_CLIENT_ID,
+            "User-Agent": BBCHAT_CLIENT_ID,
+        }
+        if self.installation_id:
+            headers["X-BBChat-Installation-Id"] = self.installation_id
+        return headers
 
     async def api(self, method: str, route: str, payload: dict[str, Any] | None = None) -> Any:
         assert self.session is not None
         url = f"{self.cfg.bbchat_url}{route}"
         async with self.session.request(method, url, headers=self._headers(), json=payload) as resp:
+            self._capture_installation_id(resp.headers.get("X-BBChat-Installation-Id"))
             text = await resp.text()
             if resp.status >= 400:
                 raise RuntimeError(f"BotBrain Chat {method} {route} -> HTTP {resp.status}: {text[:300]}")
@@ -632,6 +662,8 @@ class BotBrainOpenHandsBridge:
 
         try:
             who = await self.api("GET", "/v1/auth/whoami")
+            if isinstance(who, dict):
+                self._capture_installation_id(who.get("installation_id"))
             me = who.get("user") if isinstance(who, dict) else None
             if not isinstance(me, dict) or not me.get("id"):
                 raise RuntimeError("BotBrain Chat /v1/auth/whoami returned no user")
@@ -663,9 +695,10 @@ class BotBrainOpenHandsBridge:
                 ws_base = self.cfg.bbchat_url.replace("http://", "ws://", 1).replace("https://", "wss://", 1)
                 ws_url = f"{ws_base}/ws?token={self.cfg.bbchat_token}&after_seq={self.last_seq}"
                 try:
-                    async with self.session.ws_connect(ws_url, heartbeat=25.0) as ws:
+                    async with self.session.ws_connect(ws_url, headers=self._ws_headers(), heartbeat=25.0) as ws:
                         self._ws = ws
                         backoff = 1.0
+                        await ws.send_json(build_ws_hello_frame(BBCHAT_CLIENT_ID, self.installation_id))
                         logger.info(
                             "BotBrain Chat WebSocket live handle=@%s after_seq=%d",
                             self.self_user["handle"],
