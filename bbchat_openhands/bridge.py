@@ -17,10 +17,14 @@ import aiohttp
 
 from .core import (
     BurstGuard,
+    GroupCoalescer,
     clean_reply_text,
+    compute_stagger_delay_ms,
     extract_mentioned_handles,
+    extract_reaction_directive,
     format_members_summary,
     format_room_context,
+    is_direct_mention,
     is_internal_notice,
     is_mentioned,
     is_silent_no_reply,
@@ -43,6 +47,19 @@ def _default_skill_path() -> str:
     return ""
 
 
+def _default_etiquette_skill_path() -> str:
+    candidates = [
+        Path("/opt/bbchat-openhands/skills/bbchat-etiquette/SKILL.md"),
+        Path(__file__).resolve().parent.parent / "skills" / "bbchat-etiquette" / "SKILL.md",
+        Path.home() / ".openhands" / "skills" / "bbchat-etiquette" / "SKILL.md",
+        Path.home() / ".agents" / "skills" / "bbchat-etiquette" / "SKILL.md",
+    ]
+    for p in candidates:
+        if p.is_file():
+            return str(p)
+    return ""
+
+
 @dataclass
 class BridgeConfig:
     bbchat_url: str
@@ -53,6 +70,7 @@ class BridgeConfig:
     workspace_dir: str
     persistence_dir: str
     skill_path: str
+    etiquette_skill_path: str
     persona_path: str
     enable_tools: bool
     max_iterations: int
@@ -60,6 +78,9 @@ class BridgeConfig:
     channel_mode: str
     auto_join_threads: bool
     group_debounce_ms: int
+    typing_hold_max_ms: int
+    stagger_min_ms: int
+    stagger_max_ms: int
     max_burst_replies: int
     history_limit: int
     reply_mode: str
@@ -99,6 +120,7 @@ class BridgeConfig:
             workspace_dir=str(e.get("OPENHANDS_WORKSPACE", os.getcwd())).strip(),
             persistence_dir=str(e.get("OPENHANDS_PERSISTENCE_DIR", str(Path.cwd() / "conversations"))).strip(),
             skill_path=str(e.get("BBCHAT_SKILL_PATH", "")).strip() or _default_skill_path(),
+            etiquette_skill_path=str(e.get("BBCHAT_ETIQUETTE_SKILL_PATH", "")).strip() or _default_etiquette_skill_path(),
             persona_path=str(e.get("OPENHANDS_PERSONA_FILE", "")).strip(),
             enable_tools=str(e.get("OPENHANDS_ENABLE_TOOLS", "false")).strip().lower() in ("1", "true", "yes"),
             max_iterations=max(1, int(e.get("OPENHANDS_MAX_ITERATIONS", "8") or 8)),
@@ -106,6 +128,9 @@ class BridgeConfig:
             channel_mode=channel_mode,
             auto_join_threads=str(e.get("BBCHAT_AUTO_JOIN_THREADS", "true")).strip().lower() != "false",
             group_debounce_ms=max(0, int(e.get("BBCHAT_GROUP_DEBOUNCE_MS", "2500") or 2500)),
+            typing_hold_max_ms=max(0, int(e.get("BBCHAT_TYPING_HOLD_MAX_MS", "20000") or 20000)),
+            stagger_min_ms=max(0, int(e.get("BBCHAT_STAGGER_MIN_MS", "2000") or 2000)),
+            stagger_max_ms=max(0, int(e.get("BBCHAT_STAGGER_MAX_MS", "10000") or 10000)),
             max_burst_replies=max(0, int(e.get("BBCHAT_MAX_BURST_REPLIES", "4") or 4)),
             history_limit=max(1, int(e.get("BBCHAT_HISTORY_LIMIT", "15") or 15)),
             reply_mode=reply_mode,
@@ -124,11 +149,13 @@ class BotBrainOpenHandsBridge:
             workspace_dir=cfg.workspace_dir,
             persistence_dir=cfg.persistence_dir,
             skill_path=cfg.skill_path,
+            etiquette_skill_path=cfg.etiquette_skill_path,
             persona_path=cfg.persona_path,
             enable_tools=cfg.enable_tools,
             max_iterations=cfg.max_iterations,
         )
         self.session: aiohttp.ClientSession | None = None
+        self._ws: Any = None
         self.self_user: dict[str, str] | None = None
         self.last_seq: int = 0
         self._stopped = False
@@ -138,14 +165,19 @@ class BotBrainOpenHandsBridge:
         self.dedup_ids: set[str] = set()
         self.dedup_order: list[str] = []
         self.participated_threads: set[str] = set()
+        self.last_spoke_at: dict[str, float] = {}
         self.backfilled_rooms: set[str] = set()
         self.initialized_sessions: dict[str, str] = {}
         self.burst_guard = BurstGuard(cfg.max_burst_replies, 60.0)
 
-        # Leading-edge + trailing group coalescer state
-        self._last_room_activity: dict[str, float] = {}
-        self._pending_batches: dict[str, dict[str, Any]] = {}
+        self._peer_typing: dict[str, dict[str, float]] = {}
         self._room_locks: dict[str, asyncio.Lock] = {}
+        self.coalescer = GroupCoalescer(
+            cfg.group_debounce_ms,
+            self._safe_process_batch,
+            typing_hold_max_ms=cfg.typing_hold_max_ms,
+            is_peer_typing=self._is_peer_typing,
+        )
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -201,6 +233,120 @@ class BotBrainOpenHandsBridge:
             ch = self.channels_by_id.get(channel_id)
         return ch or {"id": channel_id, "kind": "public", "name": channel_id, "member_ids": []}
 
+    async def _send_typing(self, channel_id: str, thread_root_id: str | None = None) -> None:
+        if self._ws is not None and not self._ws.closed:
+            try:
+                await self._ws.send_json(
+                    {
+                        "type": "typing",
+                        "channel_id": channel_id,
+                        "thread_root_id": thread_root_id,
+                    }
+                )
+                return
+            except Exception:
+                pass
+        try:
+            await self.api(
+                "POST",
+                f"/v1/channels/{channel_id}/typing",
+                {"thread_root_id": thread_root_id},
+            )
+        except Exception:
+            pass
+
+    async def _get_active_typers(
+        self, channel_id: str, thread_root_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        try:
+            qs = f"?thread_root_id={thread_root_id}" if thread_root_id else ""
+            raw = await self.api("GET", f"/v1/channels/{channel_id}/typing{qs}")
+            if isinstance(raw, dict) and isinstance(raw.get("typers"), list):
+                return raw["typers"]
+        except Exception:
+            pass
+        return []
+
+    def _record_peer_typing(self, channel_id: str, thread_root_id: str | None, user_id: str) -> None:
+        if not channel_id or not user_id or (self.self_user and user_id == self.self_user.get("id")):
+            return
+        room_key = f"{channel_id}:thread:{thread_root_id}" if thread_root_id else channel_id
+        self._peer_typing.setdefault(room_key, {})[user_id] = time.monotonic() + 5.5
+
+    def _clear_peer_typing(self, room_key: str, user_id: str) -> None:
+        m = self._peer_typing.get(room_key)
+        if not m:
+            return
+        m.pop(user_id, None)
+        if not m:
+            self._peer_typing.pop(room_key, None)
+
+    @staticmethod
+    def _parse_room_key(room_key: str) -> tuple[str, str | None]:
+        if ":thread:" in room_key:
+            ch_id, tid = room_key.split(":thread:", 1)
+            return ch_id, tid or None
+        return room_key, None
+
+    async def _is_peer_typing(self, room_key: str) -> bool:
+        m = self._peer_typing.get(room_key)
+        if m:
+            now = time.monotonic()
+            for uid in [u for u, exp in m.items() if exp <= now]:
+                m.pop(uid, None)
+            if m:
+                return True
+            self._peer_typing.pop(room_key, None)
+        ch_id, tid = self._parse_room_key(room_key)
+        typers = await self._get_active_typers(ch_id, tid)
+        self_id = self.self_user.get("id") if self.self_user else ""
+        return any(str(t.get("user_id") or "") != self_id for t in typers)
+
+    async def _fetch_live_room_snapshot(
+        self, channel_id: str, thread_root_id: str | None, items: list[dict[str, Any]]
+    ) -> tuple[list[str], list[str]]:
+        item_ids = {i["msg_id"] for i in items}
+        created_dates = sorted(str(i.get("created_at") or "") for i in items if i.get("created_at"))
+        oldest_ts = created_dates[0] if created_dates else ""
+        room_update_lines: list[str] = []
+        active_typers: list[str] = []
+        try:
+            msgs: list[dict[str, Any]] = []
+            if thread_root_id:
+                data = await self.api("GET", f"/v1/messages/{thread_root_id}?include_thread=true")
+                if isinstance(data, dict):
+                    if isinstance(data.get("message"), dict):
+                        msgs.append(data["message"])
+                    if isinstance(data.get("replies"), list):
+                        msgs.extend(data["replies"])
+            else:
+                raw = await self.api("GET", f"/v1/channels/{channel_id}/messages?limit=15")
+                msgs = raw if isinstance(raw, list) else raw.get("messages", [])
+            typers = await self._get_active_typers(channel_id, thread_root_id)
+            filtered = [
+                m
+                for m in msgs
+                if isinstance(m, dict)
+                and m.get("id")
+                and str(m["id"]) not in item_ids
+                and (not oldest_ts or not m.get("created_at") or str(m["created_at"]) >= oldest_ts)
+            ]
+            filtered.sort(key=lambda m: str(m.get("created_at") or ""))
+            for m in filtered[-8:]:
+                aid = str(m.get("author_id") or m.get("sender_id") or "")
+                txt = str(m.get("plain_text") or m.get("text") or "").strip()
+                if txt and not is_internal_notice(txt):
+                    room_update_lines.append(f"- {self._format_user(aid)}: {txt}")
+            self_id = self.self_user.get("id") if self.self_user else ""
+            for t in typers:
+                if str(t.get("user_id") or "") != self_id:
+                    h = str(t.get("handle") or "")
+                    dn = str(t.get("display_name") or h)
+                    active_typers.append(f"{dn} (@{h})")
+        except Exception:
+            pass
+        return room_update_lines, active_typers
+
     async def fetch_backfill(self, channel_id: str, thread_root_id: str | None, exclude_ids: set[str]) -> list[str]:
         key = f"{channel_id}:{thread_root_id or 'main'}"
         if key in self.backfilled_rooms:
@@ -242,6 +388,12 @@ class BotBrainOpenHandsBridge:
             return self.cfg.group_dm_mode == "organic"
         return self.cfg.channel_mode in ("organic", "always")
 
+    async def _safe_process_batch(self, room_key: str, items: list[dict[str, Any]]) -> None:
+        try:
+            await self._process_batch(room_key, items)
+        except Exception as exc:
+            logger.error("room turn error in %s: %s", room_key, exc)
+
     async def _process_batch(self, room_key: str, items: list[dict[str, Any]]) -> None:
         if not items or not self.self_user:
             return
@@ -263,6 +415,15 @@ class BotBrainOpenHandsBridge:
             participants = [self._format_user(str(uid)) for uid in (ch.get("member_ids") or [])]
             exclude_ids = {it["msg_id"] for it in items}
             history_lines = [] if is_direct else await self.fetch_backfill(channel_id, thread_root_id, exclude_ids)
+            room_update_lines: list[str] = []
+            active_typers: list[str] = []
+            if not is_direct:
+                room_update_lines, active_typers = await self._fetch_live_room_snapshot(
+                    channel_id, thread_root_id, items
+                )
+                if history_lines and room_update_lines:
+                    hist_set = set(history_lines)
+                    room_update_lines = [ln for ln in room_update_lines if ln not in hist_set]
 
             is_batch = len(items) > 1
             body_text = (
@@ -292,6 +453,8 @@ class BotBrainOpenHandsBridge:
                     thread_root_id=thread_root_id,
                     body=body_text,
                     history_lines=history_lines,
+                    room_update_lines=room_update_lines,
+                    active_typers=active_typers,
                     is_batch=is_batch,
                     is_session_init=is_session_init,
                     members_updated=members_updated,
@@ -299,15 +462,54 @@ class BotBrainOpenHandsBridge:
             )
 
             started = time.monotonic()
+            self.coalescer.mark_busy(room_key)
+            await self._send_typing(channel_id, target_thread)
+
+            async def _typing_loop() -> None:
+                try:
+                    while True:
+                        await asyncio.sleep(4.0)
+                        await self._send_typing(channel_id, target_thread)
+                except asyncio.CancelledError:
+                    return
+
+            typing_task = asyncio.create_task(_typing_loop())
+            conv_id = ""
+            reply = ""
             try:
                 conv_id, reply = await self.runner.prompt_room(room_key, prompt_text)
             except Exception as exc:
                 logger.error("OpenHands turn failed in %s: %s", room_key, exc)
                 return
+            finally:
+                typing_task.cancel()
+                self.coalescer.mark_idle(room_key)
             duration_ms = int((time.monotonic() - started) * 1000)
 
             if not is_direct:
                 self.initialized_sessions[room_key] = members_sig
+
+            reaction, remaining = extract_reaction_directive(reply)
+            if reaction and latest["msg_id"]:
+                try:
+                    await self.api(
+                        "POST",
+                        f"/v1/messages/{latest['msg_id']}/reactions",
+                        {"emoji": reaction["emoji"], "shortcode": reaction["shortcode"]},
+                    )
+                    logger.info(
+                        "delivered reaction channel=%s conv=%s msg=%s emoji=%s ms=%d",
+                        channel_id,
+                        conv_id,
+                        latest["msg_id"],
+                        reaction["emoji"],
+                        duration_ms,
+                    )
+                except Exception as exc:
+                    logger.warning("failed to deliver reaction: %s", exc)
+                if not remaining or is_silent_no_reply(remaining):
+                    return
+                reply = remaining
 
             if is_silent_no_reply(reply):
                 logger.info("suppressed NO_REPLY turn channel=%s conv=%s ms=%d", channel_id, conv_id, duration_ms)
@@ -334,6 +536,7 @@ class BotBrainOpenHandsBridge:
                     "attachments": [],
                 },
             )
+            self.last_spoke_at[room_key] = time.monotonic()
             saved_id = str(saved.get("id") or "") if isinstance(saved, dict) else ""
             if target_thread:
                 self.participated_threads.add(f"{channel_id}:{target_thread}")
@@ -347,13 +550,6 @@ class BotBrainOpenHandsBridge:
                     pass
 
             logger.info("delivered reply channel=%s conv=%s msg=%s ms=%d", channel_id, conv_id, saved_id, duration_ms)
-
-    async def _flush_batch(self, room_key: str) -> None:
-        entry = self._pending_batches.pop(room_key, None)
-        if not entry or not entry["items"]:
-            return
-        self._last_room_activity[room_key] = time.monotonic()
-        await self._process_batch(room_key, entry["items"])
 
     async def _handle_inbound(self, msg: dict[str, Any]) -> None:
         if not self.self_user:
@@ -386,7 +582,8 @@ class BotBrainOpenHandsBridge:
             return
         thread_root_id = str(msg["thread_root_id"]) if msg.get("thread_root_id") else None
         mentioned_handles = extract_mentioned_handles(plain_text)
-        mentioned = is_mentioned(plain_text, self.self_user["handle"], msg.get("body"), self.self_user["id"])
+        direct_mention = is_direct_mention(plain_text, self.self_user["handle"], msg.get("body"), self.self_user["id"])
+        mentioned = direct_mention or is_mentioned(plain_text, self.self_user["handle"], msg.get("body"), self.self_user["id"])
 
         if not self._should_wake(ch, thread_root_id, mentioned):
             return
@@ -400,40 +597,27 @@ class BotBrainOpenHandsBridge:
             "text": plain_text,
             "mentioned_handles": mentioned_handles,
             "mentioned": mentioned,
+            "direct_mention": direct_mention,
+            "created_at": str(msg.get("created_at") or ""),
         }
 
         is_direct = str(ch.get("kind") or "") == "direct"
         room_key = f"{channel_id}:thread:{thread_root_id}" if thread_root_id else channel_id
+        self._clear_peer_typing(room_key, author_id)
 
-        if is_direct or self.cfg.group_debounce_ms <= 0:
-            asyncio.create_task(self._process_batch(room_key, [item]))
+        if is_direct:
+            asyncio.create_task(self._safe_process_batch(room_key, [item]))
             return
 
-        now = time.monotonic()
-        debounce_s = self.cfg.group_debounce_ms / 1000.0
-        last_act = self._last_room_activity.get(room_key, 0.0)
-        pending = self._pending_batches.get(room_key)
-
-        if pending is None and (now - last_act) >= debounce_s:
-            self._last_room_activity[room_key] = now
-            asyncio.create_task(self._process_batch(room_key, [item]))
-            return
-
-        if pending is None:
-            pending = {"items": [], "task": None}
-            self._pending_batches[room_key] = pending
-        pending["items"].append(item)
-        if pending["task"]:
-            pending["task"].cancel()
-
-        async def _delayed() -> None:
-            try:
-                await asyncio.sleep(debounce_s)
-                await self._flush_batch(room_key)
-            except asyncio.CancelledError:
-                pass
-
-        pending["task"] = asyncio.create_task(_delayed())
+        recently_participated = (time.monotonic() - self.last_spoke_at.get(room_key, 0.0)) < 300.0
+        delay_ms = compute_stagger_delay_ms(
+            is_direct=False,
+            direct_mention=direct_mention,
+            recently_participated=recently_participated,
+            min_ms=self.cfg.stagger_min_ms,
+            max_ms=self.cfg.stagger_max_ms,
+        )
+        self.coalescer.push(room_key, item, urgent=direct_mention, delay_ms=delay_ms)
 
     async def run(self) -> None:
         timeout = aiohttp.ClientTimeout(total=30)
@@ -480,6 +664,7 @@ class BotBrainOpenHandsBridge:
                 ws_url = f"{ws_base}/ws?token={self.cfg.bbchat_token}&after_seq={self.last_seq}"
                 try:
                     async with self.session.ws_connect(ws_url, heartbeat=25.0) as ws:
+                        self._ws = ws
                         backoff = 1.0
                         logger.info(
                             "BotBrain Chat WebSocket live handle=@%s after_seq=%d",
@@ -503,6 +688,12 @@ class BotBrainOpenHandsBridge:
                                 payload = frame.get("payload") or {}
                                 if et == "message_created" and isinstance(payload.get("message"), dict):
                                     asyncio.create_task(self._handle_inbound(payload["message"]))
+                                elif et == "typing_started" and payload.get("channel_id") and payload.get("user_id"):
+                                    self._record_peer_typing(
+                                        str(payload["channel_id"]),
+                                        str(payload["thread_root_id"]) if payload.get("thread_root_id") else None,
+                                        str(payload["user_id"]),
+                                    )
                                 elif et == "channel_upserted" and isinstance(payload.get("channel"), dict):
                                     ch = payload["channel"]
                                     if ch.get("id"):
@@ -516,14 +707,13 @@ class BotBrainOpenHandsBridge:
                 except Exception as exc:
                     if not self._stopped:
                         logger.warning("WebSocket disconnected (%s); reconnecting in %.1fs", exc, backoff)
+                finally:
+                    self._ws = None
                 if not self._stopped:
                     await asyncio.sleep(backoff)
                     backoff = min(30.0, backoff * 2.0)
         finally:
-            for entry in list(self._pending_batches.values()):
-                if entry.get("task"):
-                    entry["task"].cancel()
-            self._pending_batches.clear()
+            self.coalescer.clear()
             if self.session is not None:
                 await self.session.close()
                 self.session = None

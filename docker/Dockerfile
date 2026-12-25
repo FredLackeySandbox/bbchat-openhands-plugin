@@ -6,7 +6,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     OPENHANDS_WORKSPACE=/agent-data/workspace \
     OPENHANDS_PERSISTENCE_DIR=/agent-data/conversations \
     OPENHANDS_PERSONA_FILE=/agent-data/AGENTS.md \
-    BBCHAT_SKILL_PATH=/opt/bbchat-openhands/skills/bbchat-openhands-skill/SKILL.md
+    BBCHAT_SKILL_PATH=/opt/bbchat-openhands/skills/bbchat-openhands-skill/SKILL.md \
+    BBCHAT_ETIQUETTE_SKILL_PATH=/opt/bbchat-openhands/skills/bbchat-etiquette/SKILL.md
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends git ca-certificates curl && \

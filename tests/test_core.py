@@ -1,10 +1,15 @@
+import asyncio
 import unittest
 
 from bbchat_openhands.core import (
     BurstGuard,
+    GroupCoalescer,
     clean_reply_text,
+    compute_stagger_delay_ms,
     extract_mentioned_handles,
+    extract_reaction_directive,
     format_room_context,
+    is_direct_mention,
     is_internal_notice,
     is_mentioned,
     is_silent_no_reply,
@@ -102,6 +107,104 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(guard.allow("r1", now=101.0))
         self.assertFalse(guard.allow("r1", now=102.0))
         self.assertTrue(guard.allow("r1", now=111.0))
+
+    def test_direct_vs_broadcast_mentions_stagger_and_reactions(self) -> None:
+        self.assertTrue(is_direct_mention("Hey @ken", "ken"))
+        self.assertTrue(
+            is_direct_mention(
+                "AST only",
+                "ken",
+                {"blocks": [{"inlines": [{"type": "mention", "user_id": "u-ken"}]}]},
+                "u-ken",
+            )
+        )
+        self.assertFalse(is_direct_mention("@here everyone look", "ken"))
+        self.assertFalse(is_direct_mention("@channel update", "ken"))
+        self.assertFalse(is_direct_mention("@everyone hi", "ken"))
+        self.assertTrue(is_mentioned("@here everyone look", "ken"))
+        self.assertTrue(is_mentioned("@everyone hi", "ken"))
+
+        self.assertEqual(compute_stagger_delay_ms(is_direct=True, direct_mention=False), 0)
+        self.assertEqual(compute_stagger_delay_ms(is_direct=False, direct_mention=True), 0)
+        self.assertEqual(
+            compute_stagger_delay_ms(
+                is_direct=False, direct_mention=False, recently_participated=True, rng=lambda: 0.0
+            ),
+            1200,
+        )
+        self.assertEqual(
+            compute_stagger_delay_ms(
+                is_direct=False, direct_mention=False, recently_participated=True, rng=lambda: 1.0
+            ),
+            3500,
+        )
+        self.assertEqual(
+            compute_stagger_delay_ms(
+                is_direct=False, direct_mention=False, recently_participated=False, rng=lambda: 0.5
+            ),
+            6000,
+        )
+
+        rx, rem = extract_reaction_directive("[[REACT:👍]]")
+        self.assertEqual(rx, {"emoji": "👍", "shortcode": "thumbsup"})
+        self.assertEqual(rem, "")
+
+    def test_room_context_live_updates_and_active_typers(self) -> None:
+        ctx = format_room_context(
+            self_name="Ken Thompson",
+            self_handle="ken",
+            channel_id="ch-9",
+            channel_kind="public",
+            channel_name="general",
+            sender_label="Alice (@alice)",
+            body="Can someone check the build?",
+            room_update_lines=["- Donald Knuth (@knuth): Build is green now."],
+            active_typers=["Grace Hopper (@grace)"],
+            is_session_init=False,
+        )
+        self.assertIn("[room activity while you waited]", ctx)
+        self.assertIn("- Donald Knuth (@knuth): Build is green now.", ctx)
+        self.assertIn("[[REACT:👍]]", ctx)
+        self.assertIn("[currently typing: Grace Hopper (@grace)]", ctx)
+
+    def test_coalescer_stagger_and_async_typing_hold(self) -> None:
+        async def _run() -> None:
+            flushes: list[tuple[str, int]] = []
+            peer_typing = True
+
+            async def on_flush(key: str, items: list[dict[str, str]]) -> None:
+                flushes.append((key, len(items)))
+
+            async def check_typing(_k: str) -> bool:
+                return peer_typing
+
+            c = GroupCoalescer(
+                40,
+                on_flush,
+                typing_hold_max_ms=200,
+                typing_step_ms=30,
+                is_peer_typing=check_typing,
+            )
+            c.push("room-urgent", {"id": "u1"}, urgent=True, delay_ms=0)
+            await asyncio.sleep(0.01)
+            self.assertEqual(flushes, [("room-urgent", 1)])
+
+            # Non-direct message buffers instead of flushing at 0ms
+            c.push("room-1", {"id": "1"}, urgent=False, delay_ms=40)
+            await asyncio.sleep(0.015)
+            self.assertEqual(len(flushes), 1)
+
+            c.push("room-1", {"id": "2"}, urgent=False, delay_ms=40)
+            await asyncio.sleep(0.08)
+            self.assertEqual(len(flushes), 1)
+
+            peer_typing = False
+            await asyncio.sleep(0.09)
+            self.assertEqual(len(flushes), 2)
+            self.assertEqual(flushes[1], ("room-1", 2))
+            c.clear()
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

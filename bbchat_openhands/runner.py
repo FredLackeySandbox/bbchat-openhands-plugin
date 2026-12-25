@@ -67,6 +67,7 @@ class OpenHandsRunner:
         workspace_dir: str,
         persistence_dir: str,
         skill_path: str = "",
+        etiquette_skill_path: str = "",
         persona_path: str = "",
         enable_tools: bool = False,
         max_iterations: int = 8,
@@ -77,6 +78,7 @@ class OpenHandsRunner:
         self.workspace_dir = str(Path(workspace_dir).resolve())
         self.persistence_dir = str(Path(persistence_dir).resolve())
         self.skill_path = skill_path
+        self.etiquette_skill_path = etiquette_skill_path
         self.persona_path = persona_path
         self.enable_tools = enable_tools
         self.max_iterations = max(1, max_iterations)
@@ -111,6 +113,12 @@ class OpenHandsRunner:
             if persona_text:
                 skills.append(Skill(name="agent-persona", content=persona_text, trigger=None))
                 suffix_parts.append(persona_text)
+
+        if self.etiquette_skill_path and Path(self.etiquette_skill_path).is_file():
+            etiquette_text = Path(self.etiquette_skill_path).read_text(encoding="utf-8").strip()
+            if etiquette_text:
+                skills.append(Skill(name="bbchat-etiquette", content=etiquette_text, trigger=None))
+                suffix_parts.append(etiquette_text)
 
         if self.skill_path and Path(self.skill_path).is_file():
             skill_text = Path(self.skill_path).read_text(encoding="utf-8").strip()
